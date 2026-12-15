@@ -14,5 +14,8 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v3
 
+    - name: Test PayWay callback handling
+      run: php tests/callback.php
+
     - name: Run plugin check
       uses: wordpress/plugin-check-action@v1

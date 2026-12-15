@@ -145,8 +145,22 @@ class WC_TPAYWAY extends WC_Payment_Gateway
     }
 
 
+    private function can_verify_payments()
+    {
+        return !empty($this->shop_id) && !empty($this->acq_id)
+            && has_filter('tpayway_expected_response_signature');
+    }
+
+    public function is_available()
+    {
+        return $this->can_verify_payments() && parent::is_available();
+    }
+
     public function admin_options()
     {
+        if (!$this->can_verify_payments()) {
+            echo '<p>' . esc_html__('PayWay checkout requires merchant credentials and a response signature verifier. Rotate any secret used with earlier plugin versions.', 'tcom-payway-wc') . '</p>';
+        }
         $hnbRatesUri = "<a href=\"" . esc_url($this->tecajnaHnbApi) . "\">HNB rates</a>";
 
         echo '<h3>' . __('PayWay Hrvatski Telekom payment gateway', 'tcom-payway-wc') . '</h3>';
@@ -256,14 +270,23 @@ class WC_TPAYWAY extends WC_Payment_Gateway
         return 1;
     }
 
+    private function checkout_signature($order_id, $amount)
+    {
+        $key = $this->acq_id;
+        return hash('sha512', $this->shop_id . $key . $order_id . $key . $amount . $key);
+    }
+
     public function generate_ipg_form($order_id)
     {
         global $wpdb;
 
         $order = wc_get_order($order_id);
-        // $productinfo = "Order $order_id";
+        if (!$this->can_verify_payments() || !$order || !$order->needs_payment()
+            || $order->get_payment_method() !== $this->id) {
+            return '';
+        }
 
-        $currency_symbol = get_woocommerce_currency();
+        $currency_symbol = $order->get_currency();
         $order_total    = $order->get_total();
 
         $table_name = $wpdb->prefix . 'tpayway_ipg';
@@ -322,7 +345,6 @@ class WC_TPAYWAY extends WC_Payment_Gateway
         $total_amount            = number_format($order_total, 2, '', '');
         $total_amount_request    = number_format($order_total, 2, ',', '');
 
-        $secret_key    = $this->acq_id;    // Secret key
         $pgw_shop_id   = $this->shop_id;
         $pgw_order_id  = $order_id;
         $pgw_amount    = $total_amount;
@@ -336,7 +358,17 @@ class WC_TPAYWAY extends WC_Payment_Gateway
         $pgw_telephone     = $order->get_billing_phone();
         $pgw_email         = $order->get_billing_email();
 
-        $pgw_signature = hash('sha512', $pgw_shop_id . $secret_key . $pgw_order_id . $secret_key . $pgw_amount . $secret_key);
+        $pgw_signature = $this->checkout_signature($pgw_order_id, $pgw_amount);
+
+        // Keep the exact EUR charge even if the exchange rate changes before return.
+        $order->update_meta_data('_tpayway_request', array(
+            'currency' => $currency_symbol,
+            'total'    => (string) $order->get_total(),
+            'amount'   => $pgw_amount,
+            'shop'     => $pgw_shop_id,
+            'mode'     => $this->pg_domain,
+        ));
+        $order->save_meta_data();
 
         $form_args = array(
             // Mandatory fields
@@ -362,7 +394,6 @@ class WC_TPAYWAY extends WC_Payment_Gateway
             'CustomerPhone'      => substr($pgw_telephone, 0, 20),
             'ReturnMethod'       => 'POST',
 
-            'acq_id'             => $this->acq_id, // Secret key
             'PurchaseAmt'        => $order_format_value,
 
             // ISO 4217
@@ -460,146 +491,103 @@ class WC_TPAYWAY extends WC_Payment_Gateway
         return isset($res[$id]) ? $res[$id] : __('Unknown response code', 'tcom-payway-wc');
     }
 
+    private function valid_payment_response($order, $response)
+    {
+        if (!$order || $order->get_payment_method() !== $this->id || $order->is_paid()
+            || !$order->needs_payment() || (string) $order->get_id() !== $response['ShoppingCartID']) {
+            return false;
+        }
+
+        $request = $order->get_meta('_tpayway_request');
+        if (!isset($request['currency'], $request['total'], $request['amount'], $request['shop'], $request['mode'])
+            || $request['currency'] !== $order->get_currency()
+            || $request['total'] !== (string) $order->get_total()
+            || $request['shop'] !== $this->shop_id || $request['mode'] !== $this->pg_domain
+            || $request['amount'] !== str_replace(array(',', '.'), '', $response['Amount'])) {
+            return false;
+        }
+
+        // The checkout digest is public and cannot authenticate a payment result.
+        $checkout = $this->checkout_signature($order->get_id(), $request['amount']);
+        if (hash_equals($checkout, strtolower($response['Signature']))) {
+            return false;
+        }
+
+        // A trusted integration must compute the expected PayWay response signature
+        // over the payment result, order and amount. Never default to the request digest.
+        $signature = $response['Signature'];
+        unset($response['Signature']);
+        $expected = apply_filters('tpayway_expected_response_signature', null, $response, $order, $this);
+        return is_string($expected) && hash_equals($expected, $signature);
+    }
+
     function check_tcompayway_response()
     {
-        if (isset($_SERVER['REQUEST_METHOD'])) {
-            if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+        if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' || !$this->can_verify_payments()) {
+            return;
+        }
+
+        foreach (array('ShoppingCartID', 'Success', 'ApprovalCode', 'Amount', 'Signature') as $field) {
+            if (!isset($_POST[$field]) || !is_string($_POST[$field]) || trim($_POST[$field]) === '') {
                 return;
             }
         }
 
-        if (!isset($_POST['ShoppingCartID'])) {
+        $response = wp_unslash($_POST);
+        if ($response['Success'] !== '1' || !preg_match('/^[1-9][0-9]*$/D', $response['ShoppingCartID'])
+            || !preg_match('/^[0-9]+[.,][0-9]{2}$/D', $response['Amount'])
+            || (isset($response['ResponseCode']) && $response['ResponseCode'] !== '0')) {
             return;
         }
 
-        $order_id     = sanitize_text_field($_POST['ShoppingCartID']);
-        $order        = wc_get_order($order_id);
-        $amount       = $this->sanitize('Amount');
-        $status       = isset($_POST['Success']) ? (int)$_POST['Success'] : 0;
-        $reasonCode   = isset($_POST['ApprovalCode']) ? (int)$_POST['ApprovalCode'] : 0;
-
-        // Return URL
-        if (!empty($_POST['ApprovalCode']) && isset($_POST['Success']) && isset($_POST['Signature'])) {
-            if ((int)$_POST['Success'] === 1) {
-                global $wpdb;
-                $table_name = $wpdb->prefix . 'tpayway_ipg';
-                $wpdb->update(
-                    $table_name,
-                    array(
-                        'response_code'      => $status,
-                        'response_code_desc' => $this->get_response_codes(0),
-                        'reason_code'        => $reasonCode,
-                        'status'             => 1,
-                    ),
-                    array('transaction_id' => $order_id),
-                    array('%d', '%s', '%d', '%d'),
-                    array('%s')
-                );
-
-                $order_note = __('PayWay Hrvatski Telekom payment successful. Unique Id: ', 'tcom-payway-wc') . $order_id;
-                $order->add_order_note(esc_html($order_note));
-                WC()->cart->empty_cart();
-
-                // Mark as on-hold (we're awaiting the payment).
-                $order->update_status('pending', __('Awaiting payment', 'tcom-payway-wc'));
-
-                $mailer      = WC()->mailer();
-                $admin_email = get_option('admin_email', '');
-
-                $message = $mailer->wrap_message(
-                    __('Payment successful', 'tcom-payway-wc'),
-                    sprintf(
-                        __('Payment on PayWay Hrvatski Telekom is successfully completed and order status is processed.', 'tcom-payway-wc'),
-                        $order->get_order_number()
-                    )
-                );
-                $mailer->send(
-                    $admin_email,
-                    sprintf(
-                        __('Payment for order no. %s was successful.', 'tcom-payway-wc'),
-                        $order->get_order_number()
-                    ),
-                    $message
-                );
-
-                $order->payment_complete();
-
-                wp_redirect($this->get_return_url($order));
-                exit;
-            }
+        $order_id = $response['ShoppingCartID'];
+        $order = wc_get_order($order_id);
+        if (!$this->valid_payment_response($order, $response) || !$order->payment_complete()) {
+            return;
         }
 
-        if (isset($_POST['Success'])) {
-            if (isset($_POST['ResponseCode'])) {
-                $responseCode = (int)$_POST['ResponseCode'];
-                if ($responseCode === 15 || $responseCode === 16) {
+        global $wpdb;
+        $table_name = $wpdb->prefix . 'tpayway_ipg';
+        $wpdb->update(
+            $table_name,
+            array(
+                'response_code'      => 1,
+                'response_code_desc' => $this->get_response_codes(0),
+                'reason_code'        => $response['ApprovalCode'],
+                'status'             => 1,
+            ),
+            array('transaction_id' => $order_id),
+            array('%d', '%s', '%s', '%d'),
+            array('%s')
+        );
 
-                    $order->add_order_note($this->get_response_codes($responseCode) . " (Code $responseCode)");
-                    $order->update_status('cancelled');
-                    WC()->cart->empty_cart();
-
-                    global $wpdb;
-                    $table_name = $wpdb->prefix . 'tpayway_ipg';
-                    $wpdb->update(
-                        $table_name,
-                        array(
-                            'response_code'      => $responseCode,
-                            'response_code_desc' => $this->get_response_codes($responseCode),
-                            'reason_code'        => 0,
-                            'status'             => 0,
-                        ),
-                        array('transaction_id' => $order_id),
-                        array('%d', '%s', '%d', '%d'),
-                        array('%s')
-                    );
-
-                    $text = '<html><meta charset="utf-8"><body><center>';
-                    $text .= esc_html__('A payment was not cancelled', 'tcom-payway-wc') . '<br>';
-                    $text .= esc_html__('Reason: ', 'tcom-payway-wc') . esc_html($this->get_response_codes($responseCode)) . '<br>';
-                    $text .= esc_html__('Order Id: ', 'tcom-payway-wc') . esc_html($order_id) . '<br>';
-                    $text .= esc_html__('Redirecting...', 'tcom-payway-wc');
-                    $text .= '</center><script>setTimeout(function(){ window.location.replace("' . esc_js($order->get_cancel_order_url()) . '"); },3000);</script></body></html>';
-
-                    echo $text;
-
-                    exit;
-                }
-            }
-
-            if ($_POST['Success'] === "0") {
-                $errorCodes = isset($_POST['ErrorCodes']) ? sanitize_text_field(json_encode($_POST['ErrorCodes'])) : '';
-
-                $order->update_status('failed');
-                $order->add_order_note($this->get_response_codes($reasonCode) . " (Code $reasonCode)");
-                WC()->cart->empty_cart();
-
-                global $wpdb;
-                $table_name = $wpdb->prefix . 'tpayway_ipg';
-                $wpdb->update(
-                    $table_name,
-                    array(
-                        'response_code'      => 0,
-                        'response_code_desc' => $errorCodes,
-                        'reason_code'        => 0,
-                        'status'             => 0,
-                    ),
-                    array('transaction_id' => $order_id),
-                    array('%d', '%s', '%d', '%d'),
-                    array('%s')
-                );
-
-                $text = '<html><meta charset="utf-8"><body><center>';
-                $text .= esc_html__('A payment was not successful or declined', 'tcom-payway-wc') . '<br>';
-                $text .= esc_html__('Reason: ', 'tcom-payway-wc') . esc_html($errorCodes) . '<br>';
-                $text .= esc_html__('Order Id: ', 'tcom-payway-wc') . esc_html($order_id) . '<br>';
-                $text .= esc_html__('Redirecting...', 'tcom-payway-wc');
-                $text .= '</center><script>setTimeout(function(){ window.location.replace("' . esc_js($order->get_cancel_order_url()) . '"); },3000);</script></body></html>';
-
-                echo $text;
-
-                exit;
-            }
+        $order_note = __('PayWay Hrvatski Telekom payment successful. Unique Id: ', 'tcom-payway-wc') . $order_id;
+        $order->add_order_note(esc_html($order_note));
+        if (WC()->cart) {
+            WC()->cart->empty_cart();
         }
+
+        $mailer      = WC()->mailer();
+        $admin_email = get_option('admin_email', '');
+
+        $message = $mailer->wrap_message(
+            __('Payment successful', 'tcom-payway-wc'),
+            sprintf(
+                __('Payment on PayWay Hrvatski Telekom is successfully completed and order status is processed.', 'tcom-payway-wc'),
+                $order->get_order_number()
+            )
+        );
+        $mailer->send(
+            $admin_email,
+            sprintf(
+                __('Payment for order no. %s was successful.', 'tcom-payway-wc'),
+                $order->get_order_number()
+            ),
+            $message
+        );
+
+        wp_redirect($this->get_return_url($order));
+        exit;
     }
 
     function get_pages($title = false, $indent = true)
