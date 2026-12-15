@@ -11,11 +11,35 @@ Support payment gateway for PayWay HT payment gateway.
 
 ![PayWay](https://raw.githubusercontent.com/marinsagovac/woocommerce-tcom-payway/master/assets/images/payway-logo.png)
 
+## Security update for merchants
+
+This checkout is disabled until a trusted PayWay response verifier is installed.
+Earlier versions included the merchant secret in the customer-facing form.
+After replacing the old code, rotate the secret with PayWay and update the
+gateway settings. Reconcile previous orders and payments already in progress
+against PayWay records before fulfillment. Older checkout sessions lack the
+stored amount required for automatic confirmation.
+
+The `tpayway_expected_response_signature` WordPress filter receives four
+arguments in order — null, the unslashed POST fields without `Signature`,
+the WooCommerce order, and the gateway. A trusted implementation must return
+the expected signature string computed according to PayWay's response
+specification, or null on any error. It must authenticate the merchant,
+order ID, successful outcome, approval code and charged amount. Never use
+the public checkout signature. If the protocol cannot authenticate these
+details, verify them directly with PayWay before enabling automatic completion.
+
+Confirm the response format and test with PayWay before enabling checkout.
+The current validation expects `Amount` in major units with two decimal
+places and a comma or period. Failure and cancellation posts leave the
+order unchanged. Run `php tests/callback.php` for local checks. The test
+signer is synthetic and must never be used in production.
+
 ## API
 
 API 2.x.x support updated to latest IntlCurrency and IntAmount 
 
-Official Croatia Hrvatski Telekom [PayWay](https://www.hrvatskitelekom.hr/poslovni/ict/poslovna-rjesenja/web-shop#payway).
+Official Croatia Hrvatski Telekom [PayWay](https://poslovni.ht.hr/payway).
 
 PayWayForm Documentation revision supported: 7.1.10
 
