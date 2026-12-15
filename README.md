@@ -13,6 +13,8 @@ Support payment gateway for PayWay HT payment gateway.
 
 ## Security update for merchants
 
+Applied from 1.9.0
+
 This checkout is disabled until a trusted PayWay response verifier is installed.
 Earlier versions included the merchant secret in the customer-facing form.
 After replacing the old code, rotate the secret with PayWay and update the
